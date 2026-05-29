@@ -258,6 +258,7 @@ Status MultiHeadAttention<T>::Compute(OpKernelContext* context) const {
     args.key = K.Get<Tensor>().Data<float>();
     args.value = V.Get<Tensor>().Data<float>();
     args.output = output->MutableData<float>();
+    args.local_window_size = local_window_size_;
 
     MlasFlashAttention(&args, tp);
     return Status::OK();

@@ -9,6 +9,11 @@
 #include "test/util/include/scoped_env_vars.h"
 #include "test/contrib_ops/attention_op_test_helper.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <random>
+
 namespace onnxruntime {
 namespace test {
 
@@ -761,6 +766,148 @@ TEST(MultiHeadAttentionTest, CrossAttention_DiffSequenceLengths_UsingDMMHAInside
   AttentionTestData data;
   GetCrossAttention_DiffSequenceLengths_UsingDMMHAInsideMHA(data);
   RunMultiHeadAttentionTests(data, DISABLE_CPU | DISABLE_WEBGPU | DISABLE_DML);
+}
+
+// ---------------------------------------------------------------------------
+// Local (sliding window) attention tests for ModernBERT support
+// ---------------------------------------------------------------------------
+
+// Compute naive bidirectional windowed attention for reference output.
+// Q, K, V are stored in BNSH layout: [batch, num_heads, seq, head_size].
+// Returns output in BSH layout: [batch, seq, num_heads * head_size].
+static std::vector<float> NaiveWindowedAttention(
+    const std::vector<float>& Q,  // [B, N, S, H]
+    const std::vector<float>& K,  // [B, N, S, H]
+    const std::vector<float>& V,  // [B, N, S, H]
+    int batch, int num_heads, int seq_len, int head_size, int window) {
+  const int half_w = window / 2;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
+  const int total = batch * num_heads * seq_len * head_size;
+  ORT_ENFORCE(static_cast<int>(Q.size()) == total);
+
+  std::vector<float> output(batch * seq_len * num_heads * head_size, 0.0f);
+
+  for (int b = 0; b < batch; ++b) {
+    for (int n = 0; n < num_heads; ++n) {
+      for (int q = 0; q < seq_len; ++q) {
+        // compute scores
+        std::vector<float> scores(seq_len, -std::numeric_limits<float>::infinity());
+        for (int k = 0; k < seq_len; ++k) {
+          if (std::abs(q - k) <= half_w) {
+            float dot = 0.0f;
+            for (int d = 0; d < head_size; ++d) {
+              dot += Q[((b * num_heads + n) * seq_len + q) * head_size + d] *
+                     K[((b * num_heads + n) * seq_len + k) * head_size + d];
+            }
+            scores[k] = dot * scale;
+          }
+        }
+        // softmax
+        float max_s = *std::max_element(scores.begin(), scores.end());
+        float sum = 0.0f;
+        for (int k = 0; k < seq_len; ++k) {
+          if (scores[k] > -1e30f) {
+            scores[k] = std::exp(scores[k] - max_s);
+            sum += scores[k];
+          } else {
+            scores[k] = 0.0f;
+          }
+        }
+        for (float& s : scores) s /= sum;
+        // weighted sum over V; output is BSH layout: [b, q, n*h + d]
+        for (int k = 0; k < seq_len; ++k) {
+          if (scores[k] == 0.0f) continue;
+          for (int d = 0; d < head_size; ++d) {
+            output[(b * seq_len + q) * (num_heads * head_size) + n * head_size + d] +=
+                scores[k] * V[((b * num_heads + n) * seq_len + k) * head_size + d];
+          }
+        }
+      }
+    }
+  }
+  return output;
+}
+
+// Helper: transpose from BSH to BNSH.
+static std::vector<float> BSH_to_BNSH(const std::vector<float>& bsh,
+                                       int batch, int seq, int num_heads, int head_size) {
+  std::vector<float> bnsh(batch * num_heads * seq * head_size);
+  for (int b = 0; b < batch; ++b)
+    for (int s = 0; s < seq; ++s)
+      for (int n = 0; n < num_heads; ++n)
+        for (int h = 0; h < head_size; ++h)
+          bnsh[((b * num_heads + n) * seq + s) * head_size + h] =
+              bsh[(b * seq + s) * (num_heads * head_size) + n * head_size + h];
+  return bnsh;
+}
+
+static void RunLocalWindowMHATest(int batch, int seq_len, int num_heads, int head_size, int window) {
+  const int hidden = num_heads * head_size;
+  const int total = batch * seq_len * hidden;
+
+  // Random reproducible inputs in BSH layout.
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> query_bsh(total), key_bsh(total), value_bsh(total);
+  for (auto& v : query_bsh) v = dist(rng);
+  for (auto& v : key_bsh) v = dist(rng);
+  for (auto& v : value_bsh) v = dist(rng);
+
+  // Reference: convert to BNSH, compute windowed attention, result is already BSH.
+  auto Q_bnsh = BSH_to_BNSH(query_bsh, batch, seq_len, num_heads, head_size);
+  auto K_bnsh = BSH_to_BNSH(key_bsh, batch, seq_len, num_heads, head_size);
+  auto V_bnsh = BSH_to_BNSH(value_bsh, batch, seq_len, num_heads, head_size);
+  auto expected = NaiveWindowedAttention(Q_bnsh, K_bnsh, V_bnsh, batch, num_heads, seq_len, head_size, window);
+
+  bool enable_cpu = (nullptr != DefaultCpuExecutionProvider().get());
+  if (!enable_cpu) return;
+
+  OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", static_cast<int64_t>(num_heads));
+  tester.AddAttribute<int64_t>("local_window_size", static_cast<int64_t>(window));
+
+  tester.AddInput<float>("query", {batch, seq_len, hidden}, query_bsh);
+  tester.AddInput<float>("key",   {batch, seq_len, hidden}, key_bsh);
+  tester.AddInput<float>("value", {batch, seq_len, hidden}, value_bsh);
+  // Optional inputs 3-9 are not used.
+  tester.AddOptionalInputEdge<float>();  // bias
+  tester.AddOptionalInputEdge<int32_t>();  // key_padding_mask
+  tester.AddOptionalInputEdge<float>();  // attention_bias
+
+  tester.AddOutput<float>("output", {batch, seq_len, hidden}, expected, /*relative_error=*/1e-4f, /*absolute_error=*/1e-4f);
+
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {kCudaExecutionProvider, kWebGpuExecutionProvider, kDmlExecutionProvider});
+}
+
+TEST(MultiHeadAttentionTest, LocalWindow_Batch1_Seq8_Window4) {
+  RunLocalWindowMHATest(/*batch=*/1, /*seq_len=*/8, /*num_heads=*/2, /*head_size=*/8, /*window=*/4);
+}
+
+TEST(MultiHeadAttentionTest, LocalWindow_Batch2_Seq8_Window4) {
+  RunLocalWindowMHATest(/*batch=*/2, /*seq_len=*/8, /*num_heads=*/2, /*head_size=*/8, /*window=*/4);
+}
+
+TEST(MultiHeadAttentionTest, LocalWindow_Batch1_Seq128_Window64) {
+  RunLocalWindowMHATest(/*batch=*/1, /*seq_len=*/128, /*num_heads=*/4, /*head_size=*/16, /*window=*/64);
+}
+
+TEST(MultiHeadAttentionTest, LocalWindow_Batch4_Seq128_Window64) {
+  RunLocalWindowMHATest(/*batch=*/4, /*seq_len=*/128, /*num_heads=*/4, /*head_size=*/16, /*window=*/64);
+}
+
+TEST(MultiHeadAttentionTest, LocalWindow_Batch1_Seq512_Window128) {
+  // Matches ModernBERT's default local attention window.
+  RunLocalWindowMHATest(/*batch=*/1, /*seq_len=*/512, /*num_heads=*/4, /*head_size=*/16, /*window=*/128);
+}
+
+TEST(MultiHeadAttentionTest, LocalWindow_Batch4_Seq512_Window128) {
+  RunLocalWindowMHATest(/*batch=*/4, /*seq_len=*/512, /*num_heads=*/4, /*head_size=*/16, /*window=*/128);
+}
+
+TEST(MultiHeadAttentionTest, LocalWindow_WindowedOutputDiffersFromFullAttention) {
+  // Sanity check: windowed output (small window) should differ from full attention,
+  // confirming the mask is actually applied.
+  RunLocalWindowMHATest(/*batch=*/1, /*seq_len=*/32, /*num_heads=*/2, /*head_size=*/8, /*window=*/8);
 }
 
 }  // namespace test

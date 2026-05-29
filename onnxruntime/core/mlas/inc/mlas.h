@@ -2266,6 +2266,9 @@ struct MlasFlashAttentionThreadedArgs {
     const float* key;
     const float* value;
     float* output;
+    // Bidirectional sliding window size (-1 = full attention).
+    // Each query token attends to KV tokens within [q - local_window_size/2, q + local_window_size/2].
+    int local_window_size = -1;
 };
 
 /**

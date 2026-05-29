@@ -24,6 +24,8 @@ MlasFlashAttentionThreaded(
     const float* key = args->key;
     const float* value = args->value;
     float* output = args->output;
+    // half_w < 0 means full (unwindowed) attention.
+    ptrdiff_t half_w = (args->local_window_size > 0) ? static_cast<ptrdiff_t>(args->local_window_size / 2) : -1;
 
 #if defined(MLAS_TARGET_AMD64) || defined(MLAS_TARGET_LARCH64)
     auto&& mlas_platform = GetMlasPlatform();
@@ -61,7 +63,18 @@ MlasFlashAttentionThreaded(
         float* temp_output = intermediate + q_block_size * kv_block_size;
         float negmax = 0;
 
-        for (ptrdiff_t ir = 0; ir < kv_sequence_length; ir += kv_block_size) {
+        // When windowed, restrict KV iteration to [kv_start, kv_end). Fully-outside blocks
+        // are skipped entirely, giving O(n) work per sequence. Boundary blocks get element-wise
+        // masking for tokens outside each query token's window.
+        ptrdiff_t kv_start = (half_w >= 0)
+            ? (std::max((ptrdiff_t)0, q_idx - half_w) / kv_block_size) * kv_block_size
+            : 0;
+        ptrdiff_t kv_end = (half_w >= 0)
+            ? std::min(kv_sequence_length, q_idx + q_block_size + half_w)
+            : kv_sequence_length;
+
+        bool first_kv_block = true;
+        for (ptrdiff_t ir = kv_start; ir < kv_end; ir += kv_block_size) {
             /*
                 S = Q[batch_idx, head_idx, q_idx:q_idx+q_block_size, :] * (K[batch_idx, head_idx, ir:ir+kv_block_size, :]).T
                 old_m = m
@@ -93,6 +106,22 @@ MlasFlashAttentionThreaded(
                      intermediate,
                      row_size_kv_capped);
 
+            // For windowed attention, mask out KV positions outside each query token's window.
+            // This handles the boundary blocks (first and last in the window) where partial overlap
+            // may exist. Interior blocks are fully within the window and need no masking.
+            if (half_w >= 0) {
+                for (ptrdiff_t irow = 0; irow < static_cast<ptrdiff_t>(row_size_q_capped); ++irow) {
+                    float* p = intermediate + irow * row_size_kv_capped;
+                    ptrdiff_t q_pos = q_idx + irow;
+                    for (ptrdiff_t j = 0; j < static_cast<ptrdiff_t>(row_size_kv_capped); ++j) {
+                        ptrdiff_t kv_pos = ir + j;
+                        if (std::abs(q_pos - kv_pos) > half_w) {
+                            p[j] = -std::numeric_limits<float>::infinity();
+                        }
+                    }
+                }
+            }
+
             for (ptrdiff_t irow = 0; irow < static_cast<ptrdiff_t>(row_size_q_capped); ++irow) {
                 float* p = intermediate + irow * row_size_kv_capped;
 
@@ -112,8 +141,7 @@ MlasFlashAttentionThreaded(
                 float rowsum = MlasComputeSumExpF32Kernel(p, p, row_size_kv_capped, &negmax);
 #endif
 
-                // Note: for ir == 0, there is actually no need to calculate exp_diff
-                if (ir != 0) {
+                if (!first_kv_block) {
                     float exp_diff = std::exp(m_diff);
                     l[irow] = exp_diff * l[irow] + rowsum;
 
@@ -122,7 +150,7 @@ MlasFlashAttentionThreaded(
                     }
                 } else {
                     l[irow] = rowsum;
-                    // When ir == 0, there is no need to scale the old result because it is zero.
+                    // First KV block: no need to scale the old result because it is zero.
                 }
             }
             MlasSgemmOperation(CBLAS_TRANSPOSE::CblasNoTrans,
@@ -135,9 +163,10 @@ MlasFlashAttentionThreaded(
                      row_size_kv_capped,
                      inputV,
                      static_cast<size_t>(v_head_size),
-                     ir == 0 ? 0.0f : 1.0f,
+                     first_kv_block ? 0.0f : 1.0f,
                      temp_output,
                      static_cast<size_t>(v_head_size));
+            first_kv_block = false;
         }
 
         float* output_row = output + ((batch_idx * q_sequence_length + q_idx) * num_heads + head_idx) * v_head_size;

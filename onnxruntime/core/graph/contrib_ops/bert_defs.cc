@@ -1108,6 +1108,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "Whether every token can only attend to previous tokens. Default value is 0.",
               AttributeProto::INT,
               static_cast<int64_t>(0))
+        .Attr("local_window_size",
+              "Sliding window size for local (bidirectional) attention. Each query token attends only "
+              "to KV tokens within distance local_window_size/2. Default -1 means full attention.",
+              AttributeProto::INT,
+              static_cast<int64_t>(-1))
         .Input(0,
                "query",
                "Query with shape (batch_size, sequence_length, hidden_size), or packed QKV with shape (batch_size, kv_sequence_length, num_heads, 3, head_size)",
@@ -1921,6 +1926,34 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
 
           schema.BuildFunction(functionProto);
           return true;
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    GeGlu, 1,
+    OpSchema()
+        .SetDoc("Gated Linear Unit with exact erf-based GELU activation. "
+                "Input X has shape (..., 2*hidden) and is split in half along the last dimension "
+                "into (left, right). Output Y = left * GELU(right) with shape (..., hidden).")
+        .Input(0, "X", "Input tensor with shape (..., 2 * hidden_size)", "T")
+        .Output(0, "Y", "Output tensor with shape (..., hidden_size)", "T")
+        .TypeConstraint("T", {"tensor(float)"}, "Constrain input and output to float32.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          if (!hasInputShape(ctx, 0)) return;
+          auto& input_shape = getInputShape(ctx, 0);
+          int rank = input_shape.dim_size();
+          if (rank < 1) return;
+          ONNX_NAMESPACE::TensorShapeProto output_shape;
+          for (int i = 0; i < rank - 1; ++i) {
+            *output_shape.add_dim() = input_shape.dim(i);
+          }
+          const auto& last_dim = input_shape.dim(rank - 1);
+          if (last_dim.has_dim_value()) {
+            output_shape.add_dim()->set_dim_value(last_dim.dim_value() / 2);
+          } else {
+            output_shape.add_dim();
+          }
+          updateOutputShape(ctx, 0, output_shape);
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(

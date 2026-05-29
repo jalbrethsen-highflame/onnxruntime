@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <cmath>
+#include <limits>
+
 #include "contrib_ops/cpu/bert/attention_base.h"
 #include "contrib_ops/cpu/bert/attention_helper.h"
 #include "core/common/common.h"
@@ -347,6 +350,26 @@ class AttentionCPUBase : public AttentionBase {
       // Output the scaled Q*K^T if needed.
       memcpy(output_qk, attention_probs,
              SafeInt<size_t>(batch_size) * num_heads_ * sequence_length * total_sequence_length * sizeof(T));
+    }
+
+    // Apply bidirectional sliding window mask when local_window_size_ is set.
+    // Each query token at position q_pos attends only to KV positions within
+    // [q_pos - half_w, q_pos + half_w]. Positions outside the window are set to -inf
+    // so they become ~0 after softmax.
+    if (local_window_size_ > 0) {
+      const int half_w = local_window_size_ / 2;
+      T* probs = static_cast<T*>(attention_probs);
+      for (int b = 0; b < batch_size * num_heads_; ++b) {
+        T* row_base = probs + static_cast<ptrdiff_t>(b) * sequence_length * total_sequence_length;
+        for (int q_pos = 0; q_pos < sequence_length; ++q_pos) {
+          T* row = row_base + q_pos * total_sequence_length;
+          for (int k_pos = 0; k_pos < total_sequence_length; ++k_pos) {
+            if (std::abs(q_pos - k_pos) > half_w) {
+              row[k_pos] = static_cast<T>(-std::numeric_limits<float>::infinity());
+            }
+          }
+        }
+      }
     }
 
     DUMP_CPU_TENSOR("QK (scaled)", attention_probs, batch_size, num_heads_, sequence_length, total_sequence_length);

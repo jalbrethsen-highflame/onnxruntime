@@ -70,6 +70,7 @@ class AttentionBase {
     }
 
     past_present_share_buffer_ = info.template GetAttrOrDefault<int64_t>("past_present_share_buffer", 0LL);
+    local_window_size_ = narrow<int>(info.template GetAttrOrDefault<int64_t>("local_window_size", -1));
 
     require_same_hidden_size_ = require_same_hidden_size;
 
@@ -103,6 +104,7 @@ class AttentionBase {
   int rotary_embedding_;                   // rotary embedding dimension
   float mask_filter_value_;                // the value to be used for filtered out positions
   float scale_;                            // the scale to be used for softmax
+  int local_window_size_;                  // -1 = full attention; >0 = bidirectional sliding window half-width*2
 };
 
 #ifndef SHARED_PROVIDER
