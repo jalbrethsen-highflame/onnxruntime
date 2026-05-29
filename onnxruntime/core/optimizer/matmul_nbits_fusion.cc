@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+// GCC 16 false-positive: constructor initializer list triggers maybe-uninitialized.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+
 #include "core/optimizer/matmul_nbits_fusion.h"
 
 #include "core/common/common.h"
@@ -140,3 +144,5 @@ MatMulNBitsFusion::MatMulNBitsFusion(const InlinedHashSet<std::string_view>& com
 }
 
 }  // namespace onnxruntime
+
+#pragma GCC diagnostic pop

@@ -1,5 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
+
+// GCC 16 false-positive: free-nonheap-object triggered by STL internals.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfree-nonheap-object"
+
 #include "core/optimizer/initializer.h"
 #include "core/optimizer/skip_layer_norm_fusion.h"
 #include "core/graph/contrib_ops/contrib_defs.h"
@@ -328,3 +333,5 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
   return Status::OK();
 }
 }  // namespace onnxruntime
+
+#pragma GCC diagnostic pop

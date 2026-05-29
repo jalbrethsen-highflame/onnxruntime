@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+// GCC 16 false-positive: free-nonheap-object in STL internals.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfree-nonheap-object"
+
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
 using namespace std;
@@ -73,3 +77,5 @@ TEST(MLOpTest, ZipMapOpInt64FloatStrideLessThanNumLabels) {
 }
 }  // namespace test
 }  // namespace onnxruntime
+
+#pragma GCC diagnostic pop
